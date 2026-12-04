@@ -49,6 +49,16 @@ python main.py --source 0 --model yolov8n.pt --proxy-wolf
 python3 main.py --pi --model best_ncnn_model
 ```
 
+### Raspberry Pi 4B live demo (without PIR sensor, with web preview)
+
+If you want to test on the Pi using only Camera Module 3 (using frame-difference motion detection instead of the PIR sensor) and view the live feed in a browser on port `8080`:
+
+```bash
+python3 main.py --pi --no-pir --proxy-wolf --silent --web
+```
+
+Then open `http://wolfpi.local:8080` (or `http://<pi-ip>:8080`) on another device on the same network. Use `--web-port` to change the port.
+
 ### Logging events to an external SSD
 
 Mount the SSD first and replace `/mnt/wolfdet` with your mount path. You can test logging without a camera or speaker like this:

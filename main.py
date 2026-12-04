@@ -1,10 +1,13 @@
 import argparse
 import csv
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
 import platform
 import random
 import subprocess
+import threading
 import time
 
 # Detection and timing settings
@@ -136,8 +139,198 @@ def run_demo(silent=False, log_file=LOG_FILE):
     print(f"\nLogged events to {log_file}")
 
 
-def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, proxy_wolf=False,
-               silent=False, log_file=LOG_FILE):
+WEB_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wolf Detection - Live Preview</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #111827; color: #f3f4f6; margin: 0; padding: 20px; }
+    .wrap { max-width: 960px; margin: 0 auto; }
+    h1 { margin: 0 0 14px; font-size: 1.5rem; }
+    .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; align-items: start; }
+    @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
+    .card { background: #1f2937; border-radius: 10px; padding: 14px; box-shadow: 0 4px 14px rgba(0,0,0,0.3); }
+    img { width: 100%; border-radius: 8px; display: block; background: #000; }
+    .badge { display: inline-block; padding: 6px 12px; border-radius: 999px; font-weight: 700; font-size: 0.95rem; margin-bottom: 12px; }
+    .b-idle { background: #374151; color: #e5e7eb; }
+    .b-detect { background: #2563eb; color: #fff; }
+    .b-wolf { background: #dc2626; color: #fff; }
+    .b-person { background: #d97706; color: #fff; }
+    .b-cool { background: #7c3aed; color: #fff; }
+    .label { font-size: 0.8rem; color: #9ca3af; text-transform: uppercase; letter-spacing: 0.04em; margin-top: 10px; }
+    .val { font-size: 1rem; margin-top: 4px; word-break: break-word; }
+    .pill { display: inline-block; background: #374151; padding: 3px 9px; border-radius: 6px; margin: 3px 4px 0 0; font-size: 0.9rem; }
+    .pill-wolf { background: #991b1b; color: #fecaca; font-weight: 700; }
+    .pill-person { background: #92400e; color: #fde68a; }
+    ul { list-style: none; padding: 0; margin: 6px 0 0; font-size: 0.85rem; }
+    li { padding: 5px 0; border-bottom: 1px solid #374151; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Wolf Detection System &mdash; Live Camera Preview</h1>
+    <div class="grid">
+      <div class="card">
+        <img src="/stream.mjpg" alt="Live camera feed">
+      </div>
+      <div class="card">
+        <div id="badge" class="badge b-idle">CONNECTING...</div>
+        <div class="label">What the camera sees</div>
+        <div id="seen" class="val">Waiting for frames...</div>
+        <div class="label">Wolf confirmation streak</div>
+        <div id="streak" class="val">0 / 3</div>
+        <div class="label">Last triggered audio</div>
+        <div id="audio" class="val">None yet</div>
+        <div class="label">Recent events</div>
+        <ul id="events"><li>No events yet</li></ul>
+      </div>
+    </div>
+  </div>
+  <script>
+    async function refresh() {
+      try {
+        const res = await fetch('/status.json', { cache: 'no-store' });
+        const d = await res.json();
+        const badge = document.getElementById('badge');
+        badge.textContent = d.status;
+        badge.className = 'badge ' + (
+          d.status.includes('WOLF_TRIGGERED') || d.status.includes('WOLF_CHECK') ? 'b-wolf' :
+          d.status.includes('PERSON_IGNORED') ? 'b-person' :
+          d.state === 'COOLDOWN' ? 'b-cool' :
+          d.state === 'DETECTING' ? 'b-detect' : 'b-idle'
+        );
+        const seen = document.getElementById('seen');
+        if (d.detections && d.detections.length) {
+          seen.innerHTML = d.detections.map(x => {
+            const cls = x.name === 'wolf' ? 'pill pill-wolf' : (x.name === 'person' ? 'pill pill-person' : 'pill');
+            return `<span class="${cls}">${x.name} ${(x.conf * 100).toFixed(0)}%</span>`;
+          }).join('');
+        } else {
+          seen.textContent = d.state === 'IDLE' ? 'Idle (waiting for motion)' : 'Nothing above threshold';
+        }
+        document.getElementById('streak').textContent = `${d.wolf_streak} / ${d.confirm_frames}`;
+        document.getElementById('audio').textContent = d.last_sound || 'None yet';
+        const ev = document.getElementById('events');
+        if (d.recent_events && d.recent_events.length) {
+          ev.innerHTML = d.recent_events.map(e => `<li>${e}</li>`).join('');
+        }
+      } catch (e) {}
+    }
+    setInterval(refresh, 400);
+    refresh();
+  </script>
+</body>
+</html>
+"""
+
+
+class WebPreviewServer:
+    def __init__(self, host="0.0.0.0", port=8080):
+        self._cond = threading.Condition()
+        self._frame = None
+        self._frame_id = 0
+        self._stopped = False
+        self._status = {
+            "state": "IDLE",
+            "status": "STARTING",
+            "detections": [],
+            "wolf_streak": 0,
+            "confirm_frames": CONFIRM_FRAMES,
+            "last_sound": None,
+            "recent_events": [],
+        }
+
+        preview = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path in ("/", "/index.html"):
+                    body = WEB_HTML.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/status.json":
+                    with preview._cond:
+                        body = json.dumps(preview._status).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/stream.mjpg":
+                    self.send_response(200)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                    self.end_headers()
+                    last_id = -1
+                    try:
+                        while True:
+                            with preview._cond:
+                                preview._cond.wait_for(
+                                    lambda: preview._stopped or (preview._frame is not None and preview._frame_id != last_id),
+                                    timeout=1.0,
+                                )
+                                if preview._stopped:
+                                    break
+                                if preview._frame is None or preview._frame_id == last_id:
+                                    continue
+                                data = preview._frame
+                                last_id = preview._frame_id
+                            self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n")
+                            self.wfile.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
+                            self.wfile.write(data)
+                            self.wfile.write(b"\r\n")
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                else:
+                    self.send_error(404)
+
+            def log_message(self, format, *args):
+                pass
+
+        class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._server = ReusableThreadingHTTPServer((host, port), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def update(self, jpeg_bytes, status_dict):
+        with self._cond:
+            self._frame = jpeg_bytes
+            self._frame_id += 1
+            self._status = status_dict
+            self._cond.notify_all()
+
+    def stop(self):
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def draw_overlay(frame, status, labels, last_sound=None):
+    import cv2
+
+    seen_text = ", ".join(f"{name} {conf:.0%}" for name, conf in labels) if labels else "none"
+    cv2.rectangle(frame, (0, 0), (frame.shape[1], 62), (20, 20, 20), -1)
+    cv2.putText(frame, status, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (0, 255, 255), 2)
+    bottom_line = f"Seen: {seen_text}"
+    if last_sound:
+        bottom_line += f" | Last audio: {last_sound}"
+    cv2.putText(frame, bottom_line[:78], (12, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (230, 230, 230), 1)
+
+
+def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
+               proxy_wolf=False, silent=False, log_file=LOG_FILE, web_port=None):
     import cv2
     from ultralytics import YOLO
 
@@ -147,21 +340,34 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, proxy_wolf=Fal
     amp = None
     picam = None
     cap = None
+    web = None
 
     if use_pi:
-        from gpiozero import MotionSensor, OutputDevice
         from picamera2 import Picamera2
 
-        pir = MotionSensor(PIR_PIN)
-        amp = OutputDevice(AMP_PIN, initial_value=False)
+        if not no_pir:
+            from gpiozero import MotionSensor, OutputDevice
+
+            pir = MotionSensor(PIR_PIN)
+            amp = OutputDevice(AMP_PIN, initial_value=False)
+
         picam = Picamera2()
         picam.configure(picam.create_video_configuration(main={"size": (640, 480), "format": "RGB888"}))
         picam.start()
+        try:
+            from libcamera import controls
+            picam.set_controls({"AfMode": controls.AfModeEnum.Continuous})
+        except Exception:
+            pass
     else:
         src = int(source) if source.isdigit() else source
         cap = cv2.VideoCapture(src)
         if not cap.isOpened():
             raise RuntimeError(f"Could not open video source: {source}")
+
+    if web_port is not None:
+        web = WebPreviewServer(port=web_port)
+        print(f"Web preview running at http://wolfpi.local:{web_port} (or http://<pi-ip>:{web_port})")
 
     state = "IDLE"
     detect_until = 0.0
@@ -169,20 +375,30 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, proxy_wolf=Fal
     wolf_streak = 0
     last_sound = None
     prev_gray = None
+    last_printed = None
+    recent_events = []
+    show_overlay = (not use_pi) or (web is not None)
 
-    print(f"Started camera mode (pi={use_pi}, model={model_path}). Press 'q' to quit.")
+    print(f"Started camera mode (pi={use_pi}, no_pir={no_pir}, model={model_path}). Press Ctrl+C to quit.")
     try:
         while True:
             now = time.time()
 
             if use_pi:
                 frame = picam.capture_array()
-                motion = pir.motion_detected
+                if no_pir:
+                    motion, prev_gray = check_frame_motion(prev_gray, frame)
+                else:
+                    motion = pir.motion_detected
             else:
                 ok, frame = cap.read()
                 if not ok:
                     break
                 motion, prev_gray = check_frame_motion(prev_gray, frame)
+
+            display_frame = frame.copy() if show_overlay else frame
+            labels = []
+            played = None
 
             if state == "COOLDOWN":
                 if now >= cooldown_until:
@@ -196,7 +412,6 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, proxy_wolf=Fal
                 status = "IDLE"
             else:
                 results = model.predict(frame, conf=CONF_THRESHOLD, imgsz=416, verbose=False)
-                labels = []
                 for box in results[0].boxes:
                     cls_name = str(results[0].names[int(box.cls[0])]).lower()
                     if proxy_wolf and cls_name == "dog":
@@ -204,11 +419,16 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, proxy_wolf=Fal
                     conf = float(box.conf[0])
                     labels.append((cls_name, conf))
 
-                    if not use_pi:
+                    if show_overlay:
                         x1, y1, x2, y2 = map(int, box.xyxy[0])
-                        color = (0, 0, 255) if cls_name == "wolf" else (0, 200, 0)
-                        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                        cv2.putText(frame, f"{cls_name} {conf:.2f}", (x1, max(20, y1 - 8)),
+                        if cls_name == "wolf":
+                            color = (0, 0, 255)
+                        elif cls_name == "person":
+                            color = (0, 165, 255)
+                        else:
+                            color = (0, 200, 0)
+                        cv2.rectangle(display_frame, (x1, y1), (x2, y2), color, 2)
+                        cv2.putText(display_frame, f"{cls_name} {conf:.2f}", (x1, max(78, y1 - 8)),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
                 action, wolf_streak, played = process_labels(
@@ -219,21 +439,54 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, proxy_wolf=Fal
 
                 if played:
                     last_sound = played
-                    if PRE_PLAY_DELAY_SEC > 0 and use_pi:
-                        time.sleep(PRE_PLAY_DELAY_SEC)
-                    state = "COOLDOWN"
-                    cooldown_until = time.time() + COOLDOWN_SEC
-                elif now >= detect_until:
-                    state = "IDLE"
+                    recent_events.insert(0, f"{datetime.now().strftime('%H:%M:%S')} WOLF_TRIGGERED ({played})")
+                    recent_events = recent_events[:10]
+                elif action == "PERSON_IGNORED":
+                    recent_events.insert(0, f"{datetime.now().strftime('%H:%M:%S')} PERSON_IGNORED")
+                    recent_events = recent_events[:10]
+
+            if show_overlay:
+                draw_overlay(display_frame, status, labels, last_sound=last_sound)
+
+            if web is not None:
+                ok_jpg, encoded = cv2.imencode(".jpg", display_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                if ok_jpg:
+                    web.update(encoded.tobytes(), {
+                        "state": state,
+                        "status": status,
+                        "detections": [{"name": n, "conf": round(c, 2)} for n, c in labels],
+                        "wolf_streak": wolf_streak,
+                        "confirm_frames": CONFIRM_FRAMES,
+                        "last_sound": last_sound,
+                        "recent_events": recent_events,
+                    })
+
+            if use_pi:
+                seen_str = ", ".join(f"{n} ({c:.2f})" for n, c in labels)
+                log_line = f"{status} | seen: {seen_str}" if seen_str else status
+                if log_line != last_printed or labels:
+                    print(f"[{datetime.now().strftime('%H:%M:%S')}] {log_line}", flush=True)
+                    last_printed = log_line
+
+            if played:
+                if PRE_PLAY_DELAY_SEC > 0 and use_pi:
+                    time.sleep(PRE_PLAY_DELAY_SEC)
+                state = "COOLDOWN"
+                cooldown_until = time.time() + COOLDOWN_SEC
+            elif state == "DETECTING" and now >= detect_until:
+                state = "IDLE"
 
             if not use_pi:
-                cv2.putText(frame, status, (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
-                cv2.imshow("Wolf Detection", frame)
+                cv2.imshow("Wolf Detection", display_frame)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
 
             time.sleep(1.0 / DETECT_FPS)
+    except KeyboardInterrupt:
+        print("\nStopping camera mode...")
     finally:
+        if web is not None:
+            web.stop()
         if cap is not None:
             cap.release()
             cv2.destroyAllWindows()
@@ -249,8 +502,11 @@ def main():
     parser.add_argument("--source", default=None, help="Webcam index (0) or video path")
     parser.add_argument("--model", default="yolov8n.pt", help="YOLO weights path")
     parser.add_argument("--pi", action="store_true", help="Use Raspberry Pi Camera Module 3 and PIR")
+    parser.add_argument("--no-pir", action="store_true", help="Use camera motion detection instead of PIR GPIO on Pi")
     parser.add_argument("--proxy-wolf", action="store_true", help="Map COCO dog class to wolf for testing")
     parser.add_argument("--silent", action="store_true", help="Skip audio playback")
+    parser.add_argument("--web", action="store_true", help="Start live web preview on port 8080")
+    parser.add_argument("--web-port", type=int, default=8080, help="Port for live web preview (default: 8080)")
     parser.add_argument("--log-file", type=Path, default=LOG_FILE, help="Path for event CSV file")
     args = parser.parse_args()
 
@@ -259,12 +515,16 @@ def main():
     if args.log_file.is_dir():
         parser.error(f"Log path is a directory: {args.log_file}")
 
+    web_port = args.web_port if args.web else None
+
     if args.pi:
-        run_camera(model_path=args.model, use_pi=True, proxy_wolf=args.proxy_wolf,
-                   silent=args.silent, log_file=args.log_file)
+        run_camera(model_path=args.model, use_pi=True, no_pir=args.no_pir,
+                   proxy_wolf=args.proxy_wolf, silent=args.silent,
+                   log_file=args.log_file, web_port=web_port)
     elif args.source is not None:
         run_camera(source=args.source, model_path=args.model, use_pi=False,
-                   proxy_wolf=args.proxy_wolf, silent=args.silent, log_file=args.log_file)
+                   proxy_wolf=args.proxy_wolf, silent=args.silent,
+                   log_file=args.log_file, web_port=web_port)
     else:
         run_demo(silent=args.silent, log_file=args.log_file)
 
