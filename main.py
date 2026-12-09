@@ -87,7 +87,8 @@ def check_frame_motion(prev_gray, frame):
     return moved_ratio > 0.01, gray
 
 
-def process_labels(labels, wolf_streak, last_sound=None, amp_device=None, silent=False, log_file=LOG_FILE):
+def process_labels(labels, wolf_streak, last_sound=None, amp_device=None,
+                   silent=False, log_file=LOG_FILE, before_playback=None):
     # Skip immediately if a person is in frame (privacy)
     for name, conf in labels:
         if name == "person" and conf >= CONF_THRESHOLD:
@@ -100,6 +101,8 @@ def process_labels(labels, wolf_streak, last_sound=None, amp_device=None, silent
         best_conf = max(wolf_confs)
         if wolf_streak >= CONFIRM_FRAMES:
             sound = pick_random_sound(last_sound)
+            if before_playback is not None:
+                before_playback()
             play_sound(sound, amp_device=amp_device, silent=silent)
             log_event("WOLF_DETERRENT", "wolf", best_conf, sound, log_file=log_file)
             return "WOLF_TRIGGERED", 0, sound
@@ -330,7 +333,8 @@ def draw_overlay(frame, status, labels, last_sound=None):
 
 
 def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
-               proxy_wolf=False, silent=False, log_file=LOG_FILE, web_port=None):
+               proxy_wolf=False, silent=False, log_file=LOG_FILE, web_port=None,
+               power_save=False):
     import cv2
     from ultralytics import YOLO
 
@@ -339,6 +343,7 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
     pir = None
     amp = None
     picam = None
+    camera_running = False
     cap = None
     web = None
 
@@ -353,12 +358,14 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
 
         picam = Picamera2()
         picam.configure(picam.create_video_configuration(main={"size": (640, 480), "format": "RGB888"}))
-        picam.start()
         try:
             from libcamera import controls
             picam.set_controls({"AfMode": controls.AfModeEnum.Continuous})
         except Exception:
             pass
+        if not power_save:
+            picam.start()
+            camera_running = True
     else:
         src = int(source) if source.isdigit() else source
         cap = cv2.VideoCapture(src)
@@ -379,16 +386,34 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
     recent_events = []
     show_overlay = (not use_pi) or (web is not None)
 
+    def stop_camera_stream():
+        nonlocal camera_running
+        if camera_running:
+            picam.stop()
+            camera_running = False
+
     print(f"Started camera mode (pi={use_pi}, no_pir={no_pir}, model={model_path}). Press Ctrl+C to quit.")
     try:
         while True:
-            now = time.time()
+            if power_save:
+                if state == "COOLDOWN":
+                    time.sleep(max(0, cooldown_until - time.monotonic()))
+                    state = "IDLE"
+                if state == "IDLE":
+                    pir.wait_for_motion()
+                    picam.start()
+                    camera_running = True
+                    state = "DETECTING"
+                    detect_until = time.monotonic() + DETECT_WINDOW_SEC
+                    wolf_streak = 0
+
+            now = time.monotonic()
 
             if use_pi:
                 frame = picam.capture_array()
                 if no_pir:
                     motion, prev_gray = check_frame_motion(prev_gray, frame)
-                else:
+                elif not power_save:
                     motion = pir.motion_detected
             else:
                 ok, frame = cap.read()
@@ -433,7 +458,8 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
 
                 action, wolf_streak, played = process_labels(
                     labels, wolf_streak, last_sound=last_sound, amp_device=amp,
-                    silent=silent, log_file=log_file
+                    silent=silent, log_file=log_file,
+                    before_playback=stop_camera_stream if power_save else None,
                 )
                 status = f"DETECTING | {action}"
 
@@ -472,9 +498,13 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
                 if PRE_PLAY_DELAY_SEC > 0 and use_pi:
                     time.sleep(PRE_PLAY_DELAY_SEC)
                 state = "COOLDOWN"
-                cooldown_until = time.time() + COOLDOWN_SEC
+                cooldown_until = time.monotonic() + COOLDOWN_SEC
             elif state == "DETECTING" and now >= detect_until:
                 state = "IDLE"
+
+            if power_save and state != "DETECTING":
+                stop_camera_stream()
+                continue
 
             if not use_pi:
                 cv2.imshow("Wolf Detection", display_frame)
@@ -490,8 +520,7 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
         if cap is not None:
             cap.release()
             cv2.destroyAllWindows()
-        if picam is not None:
-            picam.stop()
+        stop_camera_stream()
         if amp is not None:
             amp.off()
 
@@ -507,8 +536,13 @@ def main():
     parser.add_argument("--silent", action="store_true", help="Skip audio playback")
     parser.add_argument("--web", action="store_true", help="Start live web preview on port 8080")
     parser.add_argument("--web-port", type=int, default=8080, help="Port for live web preview (default: 8080)")
+    parser.add_argument("--power-save", action="store_true",
+                        help="Stop camera streaming between PIR-triggered detection windows")
     parser.add_argument("--log-file", type=Path, default=LOG_FILE, help="Path for event CSV file")
     args = parser.parse_args()
+
+    if args.power_save and (not args.pi or args.no_pir or args.web):
+        parser.error("--power-save requires --pi with a PIR sensor and web preview disabled")
 
     if not args.log_file.parent.is_dir():
         parser.error(f"Log directory does not exist: {args.log_file.parent}")
@@ -520,7 +554,7 @@ def main():
     if args.pi:
         run_camera(model_path=args.model, use_pi=True, no_pir=args.no_pir,
                    proxy_wolf=args.proxy_wolf, silent=args.silent,
-                   log_file=args.log_file, web_port=web_port)
+                   log_file=args.log_file, web_port=web_port, power_save=args.power_save)
     elif args.source is not None:
         run_camera(source=args.source, model_path=args.model, use_pi=False,
                    proxy_wolf=args.proxy_wolf, silent=args.silent,

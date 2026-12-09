@@ -59,6 +59,22 @@ python3 main.py --pi --no-pir --proxy-wolf --silent --web
 
 Then open `http://wolfpi.local:8080` (or `http://<pi-ip>:8080`) on another device on the same network. Use `--web-port` to change the port.
 
+### Power-saving mode with a PIR sensor
+
+```bash
+python3 main.py --pi --model best_ncnn_model --power-save
+```
+
+With a PIR sensor connected, this mode waits for motion with the camera stream
+stopped. The model stays loaded. The stream stops again when a detection window
+expires or immediately before response audio plays. It stays stopped during
+cooldown. Continuous web preview and camera-based
+motion detection require an active stream and cannot be combined with this mode.
+
+Compare against the same command without `--power-save` using an inline power
+meter. Record idle power and motion-to-confirmation latency, and test short
+crossings to see whether camera startup causes missed detections.
+
 ### Logging events to an external SSD
 
 Mount the SSD first and replace `/mnt/wolfdet` with your mount path. You can test logging without a camera or speaker like this:
