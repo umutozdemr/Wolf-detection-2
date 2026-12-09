@@ -75,6 +75,26 @@ Compare against the same command without `--power-save` using an inline power
 meter. Record idle power and motion-to-confirmation latency, and test short
 crossings to see whether camera startup causes missed detections.
 
+### Benchmark detection timing
+
+On the Pi, connect the PIR sensor and leave the web preview off. Run both
+commands with the same model and repeat the same crossings in each mode.
+
+```bash
+python3 main.py --pi --model best_ncnn_model --silent --benchmark timing.csv
+python3 main.py --pi --model best_ncnn_model --silent --benchmark timing.csv --power-save
+```
+
+Both runs append to `timing.csv`. Each completed detection window records the
+mode, the time from the software noticing PIR motion to the first inference
+frame, and whether detection was confirmed or timed out. Confirmed detections
+also record the time to confirmation before audio playback.
+
+Count attempted crossings separately because a crossing that never triggers
+the PIR produces no row. Use an inline power meter to measure energy alongside
+the timing benchmark. See [benchmark-notes.txt](benchmark-notes.txt) for the
+CSV column definitions and comparison steps.
+
 ### Logging events to an external SSD
 
 Mount the SSD first and replace `/mnt/wolfdet` with your mount path. You can test logging without a camera or speaker like this:

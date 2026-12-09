@@ -21,3 +21,14 @@ to check for missed events caused by camera startup.
 The power model estimates 50.90 Wh/day at baseline and 43.75 Wh/day if idle
 draw drops by 0.30 W (about 14% less energy). The 0.30 W drop is a simulation
 input. Actual power savings still need to be measured on the Pi.
+
+Timing benchmark
+
+    python3 main.py --pi --model best_ncnn_model --silent --benchmark timing.csv
+    python3 main.py --pi --model best_ncnn_model --silent --benchmark timing.csv --power-save
+
+The CSV appends a row for each completed detection window. It records the mode,
+the outcome, and the milliseconds from software noticing PIR motion to the
+first frame used for inference and to confirmation before audio. A timeout has
+an empty confirmation field. Count all attempted crossings separately to catch
+events that never triggered PIR. Use an inline meter for power readings.

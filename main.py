@@ -332,9 +332,23 @@ def draw_overlay(frame, status, labels, last_sound=None):
     cv2.putText(frame, bottom_line[:78], (12, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (230, 230, 230), 1)
 
 
+def log_benchmark(path, power_save, outcome, motion_at, first_frame_at, confirmed_at):
+    with path.open("a", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        if stream.tell() == 0:
+            writer.writerow(["mode", "outcome", "motion_to_first_frame_ms",
+                             "motion_to_confirmation_ms"])
+        writer.writerow([
+            "power_save" if power_save else "baseline",
+            outcome,
+            round((first_frame_at - motion_at) * 1000, 1),
+            "" if confirmed_at is None else round((confirmed_at - motion_at) * 1000, 1),
+        ])
+
+
 def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
                proxy_wolf=False, silent=False, log_file=LOG_FILE, web_port=None,
-               power_save=False):
+               power_save=False, benchmark_file=None):
     import cv2
     from ultralytics import YOLO
 
@@ -385,12 +399,22 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
     last_printed = None
     recent_events = []
     show_overlay = (not use_pi) or (web is not None)
+    motion_at = first_frame_at = confirmed_at = None
 
     def stop_camera_stream():
         nonlocal camera_running
         if camera_running:
             picam.stop()
             camera_running = False
+
+    def on_confirmation():
+        nonlocal confirmed_at
+        if benchmark_file is not None:
+            confirmed_at = time.monotonic()
+        if power_save:
+            stop_camera_stream()
+
+    before_playback = on_confirmation if power_save or benchmark_file is not None else None
 
     print(f"Started camera mode (pi={use_pi}, no_pir={no_pir}, model={model_path}). Press Ctrl+C to quit.")
     try:
@@ -401,6 +425,8 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
                     state = "IDLE"
                 if state == "IDLE":
                     pir.wait_for_motion()
+                    motion_at = time.monotonic()
+                    first_frame_at = confirmed_at = None
                     picam.start()
                     camera_running = True
                     state = "DETECTING"
@@ -431,11 +457,15 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
                 status = f"COOLDOWN ({max(0, cooldown_until - now):.0f}s)"
             elif state == "IDLE":
                 if motion:
+                    motion_at = time.monotonic()
+                    first_frame_at = confirmed_at = None
                     state = "DETECTING"
                     detect_until = now + DETECT_WINDOW_SEC
                     wolf_streak = 0
                 status = "IDLE"
             else:
+                if benchmark_file is not None and first_frame_at is None:
+                    first_frame_at = time.monotonic()
                 results = model.predict(frame, conf=CONF_THRESHOLD, imgsz=416, verbose=False)
                 for box in results[0].boxes:
                     cls_name = str(results[0].names[int(box.cls[0])]).lower()
@@ -459,7 +489,7 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
                 action, wolf_streak, played = process_labels(
                     labels, wolf_streak, last_sound=last_sound, amp_device=amp,
                     silent=silent, log_file=log_file,
-                    before_playback=stop_camera_stream if power_save else None,
+                    before_playback=before_playback,
                 )
                 status = f"DETECTING | {action}"
 
@@ -502,6 +532,11 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
             elif state == "DETECTING" and now >= detect_until:
                 state = "IDLE"
 
+            if benchmark_file is not None and first_frame_at is not None and state != "DETECTING":
+                log_benchmark(benchmark_file, power_save, "confirmed" if played else "timeout",
+                              motion_at, first_frame_at, confirmed_at)
+                first_frame_at = None
+
             if power_save and state != "DETECTING":
                 stop_camera_stream()
                 continue
@@ -538,11 +573,20 @@ def main():
     parser.add_argument("--web-port", type=int, default=8080, help="Port for live web preview (default: 8080)")
     parser.add_argument("--power-save", action="store_true",
                         help="Stop camera streaming between PIR-triggered detection windows")
+    parser.add_argument("--benchmark", type=Path, metavar="CSV",
+                        help="Append per-window PIR timing to a CSV file")
     parser.add_argument("--log-file", type=Path, default=LOG_FILE, help="Path for event CSV file")
     args = parser.parse_args()
 
     if args.power_save and (not args.pi or args.no_pir or args.web):
         parser.error("--power-save requires --pi with a PIR sensor and web preview disabled")
+    if args.benchmark is not None:
+        if not args.pi or args.no_pir or args.web:
+            parser.error("--benchmark requires --pi with a PIR sensor and web preview disabled")
+        if not args.benchmark.parent.is_dir() or args.benchmark.is_dir():
+            parser.error("--benchmark requires a file path in an existing directory")
+        if args.benchmark.resolve() == args.log_file.resolve():
+            parser.error("--benchmark and --log-file require different paths")
 
     if not args.log_file.parent.is_dir():
         parser.error(f"Log directory does not exist: {args.log_file.parent}")
@@ -554,7 +598,8 @@ def main():
     if args.pi:
         run_camera(model_path=args.model, use_pi=True, no_pir=args.no_pir,
                    proxy_wolf=args.proxy_wolf, silent=args.silent,
-                   log_file=args.log_file, web_port=web_port, power_save=args.power_save)
+                   log_file=args.log_file, web_port=web_port, power_save=args.power_save,
+                   benchmark_file=args.benchmark)
     elif args.source is not None:
         run_camera(source=args.source, model_path=args.model, use_pi=False,
                    proxy_wolf=args.proxy_wolf, silent=args.silent,

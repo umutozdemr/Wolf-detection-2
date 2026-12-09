@@ -1,0 +1,41 @@
+WolfDet timing benchmark
+========================
+
+Purpose
+-------
+The benchmark compares detection timing with the camera streaming continuously
+and with --power-save, which starts the stream after PIR motion. It shows
+whether starting the camera on demand adds delay or leads to more timeouts.
+
+How to run
+----------
+From the project directory on the Pi, connect the PIR sensor and leave the
+web preview off. Use the same model and test conditions for both runs.
+
+    python3 main.py --pi --model best_ncnn_model --silent --benchmark timing.csv
+    python3 main.py --pi --model best_ncnn_model --silent --benchmark timing.csv --power-save
+
+Both commands append to timing.csv. Use a new filename for a fresh test.
+
+What the CSV records
+--------------------
+Each completed detection window adds one row.
+
+    mode                            baseline or power_save
+    outcome                         confirmed or timeout
+    motion_to_first_frame_ms        Time from software noticing PIR motion
+                                    to the first frame used for inference
+    motion_to_confirmation_ms       Time from software noticing PIR motion
+                                    to confirmation before audio playback.
+                                    This field is blank for timeouts.
+
+How to compare the runs
+-----------------------
+Repeat the same short and long crossings in each mode. Compare the typical
+delays, the slowest delays, and the number of confirmations and timeouts.
+Keep a separate count of attempted crossings because a crossing that never
+triggers the PIR produces no row. Use a target the model recognizes when
+testing confirmations.
+
+Use an inline power meter to measure watts or watt-hours alongside the
+benchmark. The CSV measures timing and detection outcomes.
