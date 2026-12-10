@@ -1,6 +1,7 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import main as app
 
@@ -29,6 +30,22 @@ class TestMain(unittest.TestCase):
             self.assertIsNotNone(sound)
             self.assertTrue(log_file.exists())
 
+    def test_pre_play_delay_runs_before_audio(self):
+        order = []
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "events.csv"
+            with mock.patch.object(app.time, "sleep", side_effect=lambda _: order.append("delay")), \
+                 mock.patch.object(app, "play_sound", side_effect=lambda *a, **k: order.append("play")):
+                app.process_labels(
+                    [("wolf", 0.92)],
+                    app.CONFIRM_FRAMES - 1,
+                    silent=False,
+                    log_file=log_file,
+                    before_playback=lambda: order.append("before"),
+                    pre_play_delay=2.0,
+                )
+        self.assertEqual(order, ["before", "delay", "play"])
+
     def test_person_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
             log_file = Path(tmp) / "events.csv"
@@ -44,6 +61,16 @@ class TestMain(unittest.TestCase):
             self.assertEqual(action, "NO_WOLF")
             self.assertEqual(streak, 0)
             self.assertIsNone(sound)
+
+    def test_active_hours_day_and_overnight(self):
+        overnight = app.parse_active_hours("18-7")
+        self.assertTrue(app.is_within_active_hours(22, overnight))
+        self.assertTrue(app.is_within_active_hours(3, overnight))
+        self.assertFalse(app.is_within_active_hours(12, overnight))
+
+        daytime = app.parse_active_hours("8-18")
+        self.assertTrue(app.is_within_active_hours(10, daytime))
+        self.assertFalse(app.is_within_active_hours(20, daytime))
 
 
 if __name__ == "__main__":

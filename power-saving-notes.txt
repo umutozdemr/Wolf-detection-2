@@ -1,34 +1,49 @@
-WolfDet power-saving mode
+WolfDet power-saving methods
 
-The Raspberry Pi previously kept the camera streaming while it waited for
-motion and during cooldown. With --power-save, the Pi waits for a PIR motion
-sensor to trigger before starting the camera stream. It stops the stream when
-the detection window expires or a confirmed detection triggers audio. The
-camera stays stopped throughout playback and cooldown. The detection model
-stays loaded so it is ready when the camera starts.
+This project combines several hardware and software energy-saving techniques
+on the Raspberry Pi 4B + Camera Module 3:
 
-Run this from the project directory on the Pi:
+1. PIR motion gating (--pi)
+   YOLO inference only runs during motion-triggered detection windows instead
+   of continuously.
 
-    python3 main.py --pi --model best_ncnn_model --power-save
+2. Camera stream stop (--power-save)
+   With a PIR sensor connected and web preview off, the Pi stops the camera
+   stream during idle, audio playback, and cooldown. It blocks on
+   pir.wait_for_motion() and restarts the stream on demand while keeping the
+   YOLO model loaded in RAM.
 
-This mode requires a PIR sensor and the web preview to be off. For a setup
-without PIR, use --no-pir and omit --web to avoid continuous JPEG encoding.
+3. Adaptive FPS and early exit (built in)
+   Detection scans at 2 FPS until a wolf candidate appears, then boosts to
+   5 FPS to finish the 3-frame confirmation quickly. If 6 consecutive frames
+   contain no detections and the PIR output is clear, the window exits early
+   instead of running YOLO for the full 15 seconds.
 
-Measure idle watts with and without --power-save using the same connected
-hardware. Test short crossings and record the time from motion to detection
-to check for missed events caused by camera startup.
+4. Amplifier GPIO power gating (AMP_PIN = GPIO 27)
+   The MAX98357A shutdown pin stays LOW (0 mA standby) and is only pulled HIGH
+   while an audio clip is actively playing.
 
-The power model estimates 50.90 Wh/day at baseline and 43.75 Wh/day if idle
-draw drops by 0.30 W (about 14% less energy). The 0.30 W drop is a simulation
-input. Actual power savings still need to be measured on the Pi.
+5. Pi OS peripheral and CPU frequency scaling (--eco-os)
+   Turns off headless HDMI output, blocks Bluetooth, turns off the board ACT
+   LED, and switches the Linux CPU governor to powersave (600 MHz) during idle
+   and cooldown, then back to ondemand during active detection. Run with sudo
+   if your user cannot write to /sys/devices/system/cpu/.../scaling_governor.
 
-Timing benchmark
+6. Active hours schedule (--active-hours START-END)
+   Optional dusk-to-dawn schedule (for example --active-hours 18-7) keeps the
+   camera stopped and sleeps during inactive daytime hours.
+
+Example command on the Pi combining all software/hardware power-saving modes:
+
+    sudo python3 main.py --pi --model best_ncnn_model --power-save --eco-os --active-hours 18-7
+
+Without a PIR sensor, use --no-pir and omit --web to avoid continuous JPEG encoding.
+
+Timing benchmark:
 
     python3 main.py --pi --model best_ncnn_model --silent --benchmark timing.csv
     python3 main.py --pi --model best_ncnn_model --silent --benchmark timing.csv --power-save
 
-The CSV appends a row for each completed detection window. It records the mode,
-the outcome, and the milliseconds from software noticing PIR motion to the
-first frame used for inference and to confirmation before audio. A timeout has
-an empty confirmation field. Count all attempted crossings separately to catch
-events that never triggered PIR. Use an inline meter for power readings.
+The CSV appends one row per completed detection window with mode, outcome,
+motion_to_first_frame_ms, and motion_to_confirmation_ms (blank on timeout).
+Use an inline USB-C power meter alongside the benchmark to record real watts.

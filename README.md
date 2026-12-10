@@ -7,17 +7,19 @@ The goal is to build an energy-efficient system on a Raspberry Pi 4B (4 GB) with
 ## How it works
 
 1. The system stays idle until motion is detected (PIR sensor on the Pi, or frame differencing on a PC).
-2. Once triggered, it runs YOLO at 4 FPS for up to 15 seconds to save CPU and battery.
+2. Once triggered, it runs YOLO at 2 FPS (stepping up to 5 FPS if a wolf appears) and exits early if the scene stays empty.
 3. Non-target animals like deer, foxes, or dogs are ignored. If a person is detected, nothing is triggered or saved for privacy.
-4. If a wolf is detected in 3 frames in a row, the script picks a random `.wav` clip from `sounds/`, plays it, logs the event to a CSV file, and waits 30 seconds before triggering again.
+4. If a wolf is detected in 3 frames in a row, the script waits a short pre-playback delay, picks a random `.wav` clip from `sounds/`, plays it, logs the event to a CSV file, and waits 30 seconds before triggering again.
 
 ## Files
 
-- `main.py` - main script for motion check, YOLO detection, audio playback, and CSV logging
+- `main.py` - main script for motion check, YOLO detection, audio playback, power saving, web preview, and CSV logging
 - `power_calc.py` - rough battery life estimates for different power setups
 - `train.py` - script to train YOLOv8n on a custom wolf dataset and export to NCNN for the Pi
-- `test_main.py` - basic unit tests for the detection/audio logic
+- `test_main.py` - unit tests for detection, delay ordering, active hours, and audio logic
 - `sounds/` - `.wav` clips of people talking (currently includes two sample clips)
+- `power-saving-notes.txt` - summary of all energy-saving options and how to test them
+- `benchmark-notes.txt` - notes on measuring PIR motion-to-detection latency
 - `docs/HARDWARE_LIST.md` - parts list and GPIO wiring notes
 - `docs/MIDTERM_PRESENTATION.md` - notes and slide plan for the midterm presentation
 
@@ -59,41 +61,28 @@ python3 main.py --pi --no-pir --proxy-wolf --silent --web
 
 Then open `http://wolfpi.local:8080` (or `http://<pi-ip>:8080`) on another device on the same network. Use `--web-port` to change the port.
 
-### Power-saving mode with a PIR sensor
+### Energy-saving modes on the Pi
 
 ```bash
+# Stop camera stream when idle/cooldown (requires PIR, web preview off):
 python3 main.py --pi --model best_ncnn_model --power-save
+
+# Also turn off HDMI/Bluetooth/LED, scale CPU governor in idle, and limit to dusk-dawn hours:
+sudo python3 main.py --pi --model best_ncnn_model --power-save --eco-os --active-hours 18-7
 ```
 
-With a PIR sensor connected, this mode waits for motion with the camera stream
-stopped. The model stays loaded. The stream stops again when a detection window
-expires or immediately before response audio plays. It stays stopped during
-cooldown. Continuous web preview and camera-based
-motion detection require an active stream and cannot be combined with this mode.
-
-Compare against the same command without `--power-save` using an inline power
-meter. Record idle power and motion-to-confirmation latency, and test short
-crossings to see whether camera startup causes missed detections.
+See [power-saving-notes.txt](power-saving-notes.txt) for details on all power-saving techniques (PIR gating, camera stop, adaptive FPS, early exit, amplifier shutdown pin, OS power tuning, and active-hours scheduling).
 
 ### Benchmark detection timing
 
-On the Pi, connect the PIR sensor and leave the web preview off. Run both
-commands with the same model and repeat the same crossings in each mode.
+On the Pi, connect the PIR sensor and leave the web preview off. Run both commands with the same model and repeat the same crossings in each mode:
 
 ```bash
 python3 main.py --pi --model best_ncnn_model --silent --benchmark timing.csv
 python3 main.py --pi --model best_ncnn_model --silent --benchmark timing.csv --power-save
 ```
 
-Both runs append to `timing.csv`. Each completed detection window records the
-mode, the time from the software noticing PIR motion to the first inference
-frame, and whether detection was confirmed or timed out. Confirmed detections
-also record the time to confirmation before audio playback.
-
-Count attempted crossings separately because a crossing that never triggers
-the PIR produces no row. Use an inline power meter to measure energy alongside
-the timing benchmark. See [benchmark-notes.txt](benchmark-notes.txt) for the
-CSV column definitions and comparison steps.
+Both runs append to `timing.csv`. See [benchmark-notes.txt](benchmark-notes.txt) for CSV columns and comparison steps.
 
 ### Logging events to an external SSD
 

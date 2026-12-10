@@ -13,8 +13,10 @@ import time
 # Detection and timing settings
 CONF_THRESHOLD = 0.60
 CONFIRM_FRAMES = 3      # require 3 hits in a row to cut down false positives
-DETECT_FPS = 4          # keep FPS low on the Pi 4 to save power
+SCAN_FPS = 2            # slower scan rate saves Pi 4 CPU until a wolf is seen
+CONFIRM_FPS = 5         # faster rate once a wolf candidate appears
 DETECT_WINDOW_SEC = 15
+EMPTY_EXIT_FRAMES = 6   # exit DETECTING early if scene stays empty and PIR clears
 COOLDOWN_SEC = 30
 PRE_PLAY_DELAY_SEC = 2  # short delay before playback (Suraci 2017 / Zanette 2023)
 
@@ -32,6 +34,57 @@ FALLBACK_SOUNDS = [
     "human_voice_4.wav",
     "human_voice_5.wav",
 ]
+
+
+def parse_active_hours(spec):
+    """Parse an hour range like '18-7' (overnight) or '6-20'."""
+    parts = spec.split("-")
+    if len(parts) != 2:
+        raise ValueError("Use START-END format, for example 18-7")
+    start_h, end_h = int(parts[0]), int(parts[1])
+    if not (0 <= start_h <= 23 and 0 <= end_h <= 23) or start_h == end_h:
+        raise ValueError("Hours must be 0-23 and start != end")
+    return start_h, end_h
+
+
+def is_within_active_hours(hour, active_hours):
+    if active_hours is None:
+        return True
+    start_h, end_h = active_hours
+    if start_h < end_h:
+        return start_h <= hour < end_h
+    return hour >= start_h or hour < end_h
+
+
+def set_cpu_governor(governor):
+    """Switch Linux CPU frequency governor (e.g. powersave vs ondemand) if permitted."""
+    if platform.system() != "Linux":
+        return False
+    changed = False
+    for path in Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cpufreq/scaling_governor"):
+        try:
+            path.write_text(governor + "\n", encoding="ascii")
+            changed = True
+        except OSError:
+            pass
+    return changed
+
+
+def enable_pi_eco_mode():
+    """Disable unused Pi peripherals (HDMI, Bluetooth, ACT LED) to lower idle watts."""
+    if platform.system() != "Linux":
+        return
+    for cmd in (["vcgencmd", "display_power", "0"], ["rfkill", "block", "bluetooth"]):
+        try:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        except FileNotFoundError:
+            pass
+    for led in ("/sys/class/leds/ACT/brightness", "/sys/class/leds/led0/brightness"):
+        try:
+            Path(led).write_text("0\n", encoding="ascii")
+        except OSError:
+            pass
+    set_cpu_governor("powersave")
 
 
 def pick_random_sound(last_sound=None):
@@ -88,7 +141,8 @@ def check_frame_motion(prev_gray, frame):
 
 
 def process_labels(labels, wolf_streak, last_sound=None, amp_device=None,
-                   silent=False, log_file=LOG_FILE, before_playback=None):
+                   silent=False, log_file=LOG_FILE, before_playback=None,
+                   pre_play_delay=0.0):
     # Skip immediately if a person is in frame (privacy)
     for name, conf in labels:
         if name == "person" and conf >= CONF_THRESHOLD:
@@ -103,6 +157,8 @@ def process_labels(labels, wolf_streak, last_sound=None, amp_device=None,
             sound = pick_random_sound(last_sound)
             if before_playback is not None:
                 before_playback()
+            if pre_play_delay > 0 and not silent:
+                time.sleep(pre_play_delay)
             play_sound(sound, amp_device=amp_device, silent=silent)
             log_event("WOLF_DETERRENT", "wolf", best_conf, sound, log_file=log_file)
             return "WOLF_TRIGGERED", 0, sound
@@ -173,7 +229,7 @@ WEB_HTML = """<!doctype html>
 </head>
 <body>
   <div class="wrap">
-    <h1>Wolf Detection System &mdash; Live Camera Preview</h1>
+    <h1>Wolf Detection System - Live Camera Preview</h1>
     <div class="grid">
       <div class="card">
         <img src="/stream.mjpg" alt="Live camera feed">
@@ -348,7 +404,7 @@ def log_benchmark(path, power_save, outcome, motion_at, first_frame_at, confirme
 
 def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
                proxy_wolf=False, silent=False, log_file=LOG_FILE, web_port=None,
-               power_save=False, benchmark_file=None):
+               power_save=False, eco_os=False, active_hours=None, benchmark_file=None):
     import cv2
     from ultralytics import YOLO
 
@@ -363,6 +419,9 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
 
     if use_pi:
         from picamera2 import Picamera2
+
+        if eco_os:
+            enable_pi_eco_mode()
 
         if not no_pir:
             from gpiozero import MotionSensor, OutputDevice
@@ -394,6 +453,7 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
     detect_until = 0.0
     cooldown_until = 0.0
     wolf_streak = 0
+    empty_streak = 0
     last_sound = None
     prev_gray = None
     last_printed = None
@@ -415,23 +475,47 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
             stop_camera_stream()
 
     before_playback = on_confirmation if power_save or benchmark_file is not None else None
+    pre_play_delay = PRE_PLAY_DELAY_SEC if use_pi else 0.0
 
-    print(f"Started camera mode (pi={use_pi}, no_pir={no_pir}, model={model_path}). Press Ctrl+C to quit.")
+    print(
+        f"Started camera mode (pi={use_pi}, no_pir={no_pir}, power_save={power_save}, "
+        f"eco_os={eco_os}, model={model_path}). Press Ctrl+C to quit."
+    )
     try:
         while True:
+            # Optional active-hours schedule (e.g. 18-7 for dusk-to-dawn wolf hours)
+            if active_hours is not None and not is_within_active_hours(datetime.now().hour, active_hours):
+                if state != "IDLE":
+                    state = "IDLE"
+                    wolf_streak = 0
+                    empty_streak = 0
+                if use_pi and power_save:
+                    stop_camera_stream()
+                if use_pi and eco_os:
+                    set_cpu_governor("powersave")
+                time.sleep(30)
+                continue
+
             if power_save:
                 if state == "COOLDOWN":
+                    if eco_os:
+                        set_cpu_governor("powersave")
                     time.sleep(max(0, cooldown_until - time.monotonic()))
                     state = "IDLE"
                 if state == "IDLE":
+                    if eco_os:
+                        set_cpu_governor("powersave")
                     pir.wait_for_motion()
                     motion_at = time.monotonic()
                     first_frame_at = confirmed_at = None
+                    if eco_os:
+                        set_cpu_governor("ondemand")
                     picam.start()
                     camera_running = True
                     state = "DETECTING"
                     detect_until = time.monotonic() + DETECT_WINDOW_SEC
                     wolf_streak = 0
+                    empty_streak = 0
 
             now = time.monotonic()
 
@@ -439,7 +523,7 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
                 frame = picam.capture_array()
                 if no_pir:
                     motion, prev_gray = check_frame_motion(prev_gray, frame)
-                elif not power_save:
+                else:
                     motion = pir.motion_detected
             else:
                 ok, frame = cap.read()
@@ -450,6 +534,7 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
             display_frame = frame.copy() if show_overlay else frame
             labels = []
             played = None
+            status = state
 
             if state == "COOLDOWN":
                 if now >= cooldown_until:
@@ -459,11 +544,17 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
                 if motion:
                     motion_at = time.monotonic()
                     first_frame_at = confirmed_at = None
+                    if use_pi and eco_os:
+                        set_cpu_governor("ondemand")
                     state = "DETECTING"
                     detect_until = now + DETECT_WINDOW_SEC
                     wolf_streak = 0
-                status = "IDLE"
-            else:
+                    empty_streak = 0
+                else:
+                    status = "IDLE"
+
+            # Run inference right away on the trigger frame (no wasted sleep before first frame)
+            if state == "DETECTING":
                 if benchmark_file is not None and first_frame_at is None:
                     first_frame_at = time.monotonic()
                 results = model.predict(frame, conf=CONF_THRESHOLD, imgsz=416, verbose=False)
@@ -490,8 +581,14 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
                     labels, wolf_streak, last_sound=last_sound, amp_device=amp,
                     silent=silent, log_file=log_file,
                     before_playback=before_playback,
+                    pre_play_delay=pre_play_delay,
                 )
                 status = f"DETECTING | {action}"
+
+                if labels:
+                    empty_streak = 0
+                else:
+                    empty_streak += 1
 
                 if played:
                     last_sound = played
@@ -525,12 +622,18 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
                     last_printed = log_line
 
             if played:
-                if PRE_PLAY_DELAY_SEC > 0 and use_pi:
-                    time.sleep(PRE_PLAY_DELAY_SEC)
                 state = "COOLDOWN"
                 cooldown_until = time.monotonic() + COOLDOWN_SEC
-            elif state == "DETECTING" and now >= detect_until:
-                state = "IDLE"
+                if use_pi and eco_os:
+                    set_cpu_governor("powersave")
+            elif state == "DETECTING":
+                # Early exit saves CPU when wind/branches triggered motion and nothing is in view
+                pir_still_active = (pir is not None and pir.motion_detected)
+                if now >= detect_until or (empty_streak >= EMPTY_EXIT_FRAMES and not pir_still_active):
+                    state = "IDLE"
+                    empty_streak = 0
+                    if use_pi and eco_os:
+                        set_cpu_governor("powersave")
 
             if benchmark_file is not None and first_frame_at is not None and state != "DETECTING":
                 log_benchmark(benchmark_file, power_save, "confirmed" if played else "timeout",
@@ -546,7 +649,9 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
 
-            time.sleep(1.0 / DETECT_FPS)
+            # Adaptive FPS: faster once a wolf is seen, slower during normal scanning/idle
+            target_fps = CONFIRM_FPS if wolf_streak > 0 else SCAN_FPS
+            time.sleep(1.0 / target_fps)
     except KeyboardInterrupt:
         print("\nStopping camera mode...")
     finally:
@@ -558,6 +663,8 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
         stop_camera_stream()
         if amp is not None:
             amp.off()
+        if use_pi and eco_os:
+            set_cpu_governor("ondemand")
 
 
 def main():
@@ -573,10 +680,21 @@ def main():
     parser.add_argument("--web-port", type=int, default=8080, help="Port for live web preview (default: 8080)")
     parser.add_argument("--power-save", action="store_true",
                         help="Stop camera streaming between PIR-triggered detection windows")
+    parser.add_argument("--eco-os", action="store_true",
+                        help="Turn off HDMI/Bluetooth/LED and scale Pi CPU governor down during idle")
+    parser.add_argument("--active-hours", default=None, metavar="START-END",
+                        help="Only monitor during these hours, e.g. 18-7 for dusk to dawn")
     parser.add_argument("--benchmark", type=Path, metavar="CSV",
                         help="Append per-window PIR timing to a CSV file")
     parser.add_argument("--log-file", type=Path, default=LOG_FILE, help="Path for event CSV file")
     args = parser.parse_args()
+
+    active_hours = None
+    if args.active_hours is not None:
+        try:
+            active_hours = parse_active_hours(args.active_hours)
+        except ValueError as exc:
+            parser.error(f"Invalid --active-hours value: {exc}")
 
     if args.power_save and (not args.pi or args.no_pir or args.web):
         parser.error("--power-save requires --pi with a PIR sensor and web preview disabled")
@@ -599,11 +717,11 @@ def main():
         run_camera(model_path=args.model, use_pi=True, no_pir=args.no_pir,
                    proxy_wolf=args.proxy_wolf, silent=args.silent,
                    log_file=args.log_file, web_port=web_port, power_save=args.power_save,
-                   benchmark_file=args.benchmark)
+                   eco_os=args.eco_os, active_hours=active_hours, benchmark_file=args.benchmark)
     elif args.source is not None:
         run_camera(source=args.source, model_path=args.model, use_pi=False,
                    proxy_wolf=args.proxy_wolf, silent=args.silent,
-                   log_file=args.log_file, web_port=web_port)
+                   log_file=args.log_file, web_port=web_port, active_hours=active_hours)
     else:
         run_demo(silent=args.silent, log_file=args.log_file)
 
