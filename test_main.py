@@ -1,3 +1,4 @@
+import csv
 from pathlib import Path
 import tempfile
 import unittest
@@ -29,6 +30,28 @@ class TestMain(unittest.TestCase):
             self.assertEqual(action, "WOLF_TRIGGERED")
             self.assertIsNotNone(sound)
             self.assertTrue(log_file.exists())
+
+    def test_confirmed_wolf_logs_playback_outcome(self):
+        cases = [
+            (False, True, "WOLF_DETERRENT"),
+            (False, False, "WOLF_AUDIO_FAILED"),
+            (True, False, "WOLF_AUDIO_SKIPPED"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "events.csv"
+            for silent, playback_ok, _ in cases:
+                with mock.patch.object(app, "play_sound", return_value=playback_ok):
+                    action, streak, sound = app.process_labels(
+                        [("wolf", 0.92)], app.CONFIRM_FRAMES - 1,
+                        silent=silent, log_file=log_file,
+                    )
+                self.assertEqual((action, streak), ("WOLF_TRIGGERED", 0))
+                self.assertIsNotNone(sound)
+            with log_file.open(newline="", encoding="utf-8") as stream:
+                self.assertEqual(
+                    [row["event"] for row in csv.DictReader(stream)],
+                    [event for _, _, event in cases],
+                )
 
     def test_pre_play_delay_runs_before_audio(self):
         order = []

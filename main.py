@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import random
 import subprocess
+import sys
 import threading
 import time
 
@@ -96,21 +97,68 @@ def pick_random_sound(last_sound=None):
 
 
 def play_sound(sound_name, amp_device=None, silent=False):
-    if amp_device is not None:
-        amp_device.on()
+    sound_path = SOUNDS_DIR / sound_name
+    if silent:
+        print(f"  [audio] {sound_name}")
+        return False
+    if not sound_path.is_file():
+        print(f"Audio file not found: {sound_path}", file=sys.stderr)
+        return False
+
     try:
-        sound_path = SOUNDS_DIR / sound_name
-        if silent or not sound_path.exists():
-            print(f"  [audio] {sound_name}")
-            return
+        if amp_device is not None:
+            amp_device.on()
         if platform.system() == "Windows":
             import winsound
-            winsound.PlaySound(str(sound_path), winsound.SND_FILENAME)
+            winsound.PlaySound(str(sound_path), winsound.SND_FILENAME | winsound.SND_NODEFAULT)
         else:
-            subprocess.run(["aplay", "-q", str(sound_path)], check=False)
+            subprocess.run(["aplay", "-q", str(sound_path)], check=True)
+        return True
+    except FileNotFoundError as exc:
+        if exc.filename == "aplay":
+            print("Audio player 'aplay' not found. On Raspberry Pi OS, install alsa-utils.",
+                  file=sys.stderr)
+        else:
+            print(f"Could not play {sound_path}: {exc}", file=sys.stderr)
+        return False
+    except subprocess.CalledProcessError as exc:
+        print(f"aplay failed for {sound_path} (exit status {exc.returncode}).", file=sys.stderr)
+        return False
+    except (OSError, RuntimeError) as exc:
+        print(f"Could not play {sound_path}: {exc}", file=sys.stderr)
+        return False
     finally:
         if amp_device is not None:
             amp_device.off()
+
+
+def run_speaker_test(use_gpio_amp=False):
+    clip = next(iter(sorted(SOUNDS_DIR.glob("*.wav"))), None)
+    if clip is None:
+        print(f"No WAV files found in {SOUNDS_DIR}. Add a WAV file and try again.",
+              file=sys.stderr)
+        return 1
+
+    amp = None
+    if use_gpio_amp:
+        try:
+            from gpiozero import OutputDevice
+
+            amp = OutputDevice(AMP_PIN, initial_value=False)
+        except (ImportError, OSError, RuntimeError) as exc:
+            print(f"Could not initialize the GPIO amplifier on BCM {AMP_PIN}: {exc}",
+                  file=sys.stderr)
+            return 1
+
+    try:
+        print(f"Playing {clip} through the default audio output...", flush=True)
+        if not play_sound(clip.name, amp_device=amp):
+            return 1
+        print("Playback completed. Check that you heard the clip through the intended speaker.")
+        return 0
+    finally:
+        if amp is not None:
+            amp.close()
 
 
 def log_event(event_type, label, confidence, sound_name="", log_file=LOG_FILE):
@@ -159,8 +207,14 @@ def process_labels(labels, wolf_streak, last_sound=None, amp_device=None,
                 before_playback()
             if pre_play_delay > 0 and not silent:
                 time.sleep(pre_play_delay)
-            play_sound(sound, amp_device=amp_device, silent=silent)
-            log_event("WOLF_DETERRENT", "wolf", best_conf, sound, log_file=log_file)
+            playback_ok = play_sound(sound, amp_device=amp_device, silent=silent)
+            if silent:
+                event_type = "WOLF_AUDIO_SKIPPED"
+            elif playback_ok:
+                event_type = "WOLF_DETERRENT"
+            else:
+                event_type = "WOLF_AUDIO_FAILED"
+            log_event(event_type, "wolf", best_conf, sound, log_file=log_file)
             return "WOLF_TRIGGERED", 0, sound
         return f"WOLF_CHECK ({wolf_streak}/{CONFIRM_FRAMES})", wolf_streak, None
 
@@ -191,7 +245,7 @@ def run_demo(silent=False, log_file=LOG_FILE):
         )
         if played:
             last_sound = played
-            print(f"[{i}] {step_name:<14} -> {action} (played {played}, cooldown {COOLDOWN_SEC}s)")
+            print(f"[{i}] {step_name:<14} -> {action} (selected {played}, cooldown {COOLDOWN_SEC}s)")
         else:
             print(f"[{i}] {step_name:<14} -> {action} {labels}")
 
@@ -384,7 +438,7 @@ def draw_overlay(frame, status, labels, last_sound=None):
     cv2.putText(frame, status, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (0, 255, 255), 2)
     bottom_line = f"Seen: {seen_text}"
     if last_sound:
-        bottom_line += f" | Last audio: {last_sound}"
+        bottom_line += f" | Last selected clip: {last_sound}"
     cv2.putText(frame, bottom_line[:78], (12, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (230, 230, 230), 1)
 
 
@@ -670,6 +724,8 @@ def run_camera(source="0", model_path="yolov8n.pt", use_pi=False, no_pir=False,
 def main():
     parser = argparse.ArgumentParser(description="Wolf detection and audio deterrent")
     parser.add_argument("--demo", action="store_true", help="Run the offline demo")
+    parser.add_argument("--test-speaker", action="store_true",
+                        help="Play one WAV file without starting detection")
     parser.add_argument("--source", default=None, help="Webcam index (0) or video path")
     parser.add_argument("--model", default="yolov8n.pt", help="YOLO weights path")
     parser.add_argument("--pi", action="store_true", help="Use Raspberry Pi Camera Module 3 and PIR")
@@ -688,6 +744,11 @@ def main():
                         help="Append per-window PIR timing to a CSV file")
     parser.add_argument("--log-file", type=Path, default=LOG_FILE, help="Path for event CSV file")
     args = parser.parse_args()
+
+    if args.test_speaker:
+        if args.silent:
+            parser.error("--test-speaker requires audio playback. Remove --silent.")
+        return run_speaker_test(use_gpio_amp=args.pi)
 
     active_hours = None
     if args.active_hours is not None:
@@ -727,4 +788,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

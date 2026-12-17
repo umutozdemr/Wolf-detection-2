@@ -37,6 +37,24 @@ pip install -r requirements.txt
 python main.py --demo
 ```
 
+### Speaker test
+
+From the project directory, play one bundled WAV through the default audio
+output without opening the camera or loading a model:
+
+```bash
+python3 main.py --test-speaker
+```
+
+For the MAX98357A amplifier wired to the Pi's BCM GPIO 27 shutdown pin,
+use `python3 main.py --test-speaker --pi` to enable it during playback.
+Use the first command for a USB or powered analog speaker. On Raspberry Pi
+OS, the audio test uses `aplay` from the `alsa-utils` package.
+
+The command reports missing clips and playback errors and exits with a
+nonzero status on failure. Listen for the clip on the intended speaker to
+confirm the physical setup.
+
 ### Webcam or video file on PC
 
 If you only have stock COCO weights (`yolov8n.pt`), you can pass `--proxy-wolf` to treat `dog` detections as `wolf` while testing:
@@ -99,6 +117,16 @@ python3 main.py --pi --model best_ncnn_model --log-file /mnt/wolfdet/events.csv
 ```
 
 Make sure the target folder already exists and the drive is mounted before starting. Without `--log-file`, events go to `events.csv` in the project directory.
+
+For a confirmed wolf detection, the CSV's `event` field records the audio outcome.
+
+- `WOLF_DETERRENT` means the audio player reported successful playback.
+- `WOLF_AUDIO_FAILED` means the clip was missing or playback failed.
+- `WOLF_AUDIO_SKIPPED` means playback was skipped because `--silent` was set.
+
+All three events count as confirmed detections. Earlier versions also used
+`WOLF_DETERRENT` for playback attempts, so older rows with that label cannot
+confirm playback.
 
 ### Power estimate and tests
 
